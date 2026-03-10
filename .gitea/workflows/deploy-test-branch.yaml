@@ -1,0 +1,54 @@
+name: Deploy instantContract Test Branch to Server
+run-name: ${{ gitea.actor }} pushed to test branch → trigger deployment 🚀
+
+# 触发条件：仅当 test 分支发生 push 事件时执行
+on:
+  push:
+    branches: [ test ]
+
+jobs:
+  Deploy-to-Crypto-Server:
+    # 运行环境：使用 Ubuntu 最新版（兼容 Gitea Runner）
+    runs-on: ubuntu-latest
+    steps:
+      # 步骤1：配置 SSH 密钥，实现无密码登录服务器
+      - name: Set up SSH for server connection
+        uses: webfactory/ssh-agent@v0.9.0  # 可靠的 SSH 密钥管理 Action（兼容 Gitea）
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}  # 从 Gitea 仓库密钥读取私钥
+
+      # 步骤2：连接服务器，切换到目标文件夹并执行部署命令
+      - name: Run deployment commands on server
+        run: |
+          # 1. 提前信任服务器主机密钥（避免首次连接"未知主机"报错）
+          ssh-keyscan -H 206.238.179.252 >> ~/.ssh/known_hosts
+          # 2. 连接服务器，执行部署命令
+          ssh root@206.238.179.252 "cd /root/anxu/instantContract && git checkout test && git pull && docker compose build && docker compose stop && docker compose up -d"
+
+      # 步骤3：发送飞书机器人通知（带签名校验）
+      - name: Send Feishu notification with signature
+        run: |
+          # 配置参数
+          WEBHOOK_URL="https://open.larksuite.com/open-apis/bot/v2/hook/e3405702-c02a-4ac0-99a1-a3b051dc9440"
+          SECRET="FWjShH5MyJyqnWk0GoX9Hh"
+          
+          # 生成时间戳（秒）- 飞书使用秒级时间戳
+          TIMESTAMP=$(date +%s)
+          
+          # 正确的签名生成方式：时间戳 + 换行符 + 秘钥
+          STRING_TO_SIGN=$''${TIMESTAMP}$'\n'${SECRET}
+          
+          # 使用HMAC-SHA256算法（与Python脚本保持一致：string_to_sign作为key，空消息作为message）
+          SIGN=$(printf "" | openssl dgst -binary -sha256 -hmac "$STRING_TO_SIGN" | base64)
+          
+          # 发送带签名的通知
+          curl -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "timestamp": '"$TIMESTAMP"',
+              "sign": "'"$SIGN"'",
+              "msg_type": "text",
+              "content": {
+                "text": "🚀 部署更新命令执行中...\n📦 正在更新 instantContract 测试环境\n⏰ 预计需要几分钟时间生效\n✅ 请稍等片刻，系统正在重启服务"
+              }
+            }'

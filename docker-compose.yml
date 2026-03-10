@@ -1,0 +1,231 @@
+services:
+  # PostgreSQL 数据库服务
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: orje13cr3nc7cqnaq0sk9no2s2dsqb6u
+      POSTGRES_DB: instantcontract
+      TZ: UTC
+    # 移除端口暴露 - 仅内部访问
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks:
+      - instantcontract-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      - "com.instantcontract.service=database"
+      - "com.instantcontract.description=PostgreSQL Database"
+
+  # 价格引擎服务
+  price-engine:
+    build:
+      context: ./price_engine
+      dockerfile: Dockerfile
+    container_name: price-engine
+    environment:
+      TZ: UTC
+      DATABASE_URL: postgresql+asyncpg://postgres:orje13cr3nc7cqnaq0sk9no2s2dsqb6u@postgres:5432/instantcontract
+      REDIS_URL: redis://redis:6379/2
+      LOG_LEVEL: INFO
+      TIINGO_API_TOKEN: 86385b19fe194de493b5bf3d982916f2944e5fb8
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - instantcontract-network
+    restart: unless-stopped
+    # 开发环境：映射 price_engine 目录以便代码修改即时生效
+    volumes:
+      - ./price_engine:/app
+      - /app/tradingview_api_py/node_modules
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:8001/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    labels:
+      - "com.instantcontract.service=price-engine"
+      - "com.instantcontract.description=Managed Market Price Engine"
+
+  # Backend 服务
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      TZ: UTC
+      DATABASE_URL: postgresql+asyncpg://postgres:orje13cr3nc7cqnaq0sk9no2s2dsqb6u@postgres:5432/instantcontract
+      ENVIRONMENT: production
+      DEBUG: "false"
+      SQL_ECHO: "false"
+      DB_POOL_SIZE: 20
+      DB_MAX_OVERFLOW: 40
+      # JWT 配置
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      JWT_ALGORITHM: HS256
+      JWT_ACCESS_TOKEN_EXPIRE_HOURS: 24
+      JWT_REFRESH_WINDOW_HOURS: 24
+      # 应用配置
+      APP_NAME: planet API
+      APP_VERSION: 1.0.0
+      # 前端 URL 配置
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      # CORS 配置
+      CORS_ORIGINS: '["http://localhost:3000"]'
+      # 频率限制
+      RATE_LIMIT_PER_MINUTE: 60
+
+      TIINGO_API_TOKEN: 86385b19fe194de493b5bf3d982916f2944e5fb8
+
+      PRICE_CACHE_MAX_AGE: 30
+
+
+      AWS_ACCESS_KEY_ID: 
+      AWS_SECRET_ACCESS_KEY: 
+      # 合约签名私钥（secretSigner 对应的私钥）
+      CONTRACT_SIGNER_PRIVATE_KEY: ${CONTRACT_SIGNER_PRIVATE_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - instantcontract-network
+    restart: unless-stopped
+    # 开发环境：映射 backend 目录以便生成的迁移文件持久化
+    volumes:
+      - ./backend:/app
+    # 不暴露端口 - 通过 frontend nginx 反向代理访问
+    labels:
+      - "com.instantcontract.service=backend"
+      - "com.instantcontract.description=Backend API Service"
+
+  # Redis 服务（Celery 消息代理）
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes:
+      - redis-data:/data
+    networks:
+      - instantcontract-network
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    labels:
+      - "com.instantcontract.service=redis"
+      - "com.instantcontract.description=Redis Message Broker for Celery"
+
+  # Celery Worker 服务
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      TZ: UTC
+      DATABASE_URL: postgresql+asyncpg://postgres:orje13cr3nc7cqnaq0sk9no2s2dsqb6u@postgres:5432/instantcontract
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      ENVIRONMENT: production
+      DEBUG: "false"
+      # JWT 配置（与 backend 保持一致）
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      JWT_ALGORITHM: HS256
+      TIINGO_API_TOKEN: 86385b19fe194de493b5bf3d982916f2944e5fb8
+      # Redis 连接池配置（优化并发场景）
+      REDIS_MAX_CONNECTIONS: "50"
+      REDIS_CONNECTION_TIMEOUT: "5"
+      REDIS_OPERATION_TIMEOUT: "5"
+      REDIS_HEALTH_CHECK_INTERVAL: "30"
+      # 合约签名私钥（与 backend 保持一致）
+      CONTRACT_SIGNER_PRIVATE_KEY: ${CONTRACT_SIGNER_PRIVATE_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - instantcontract-network
+    restart: unless-stopped
+    # 开发环境：映射 backend 目录
+    volumes:
+      - ./backend:/app
+    command: celery -A celery_app worker --loglevel=info --concurrency=4
+    labels:
+      - "com.instantcontract.service=celery-worker"
+      - "com.instantcontract.description=Celery Worker for Settlement Tasks"
+
+  # Celery Beat 服务（定时任务调度器）
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      TZ: UTC
+      DATABASE_URL: postgresql+asyncpg://postgres:orje13cr3nc7cqnaq0sk9no2s2dsqb6u@postgres:5432/instantcontract
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      ENVIRONMENT: production
+      DEBUG: "false"
+      # JWT 配置（与 backend 保持一致）
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-your-secret-key-change-in-production}
+      JWT_ALGORITHM: HS256
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - instantcontract-network
+    restart: unless-stopped
+    # 开发环境：映射 backend 目录
+    volumes:
+      - ./backend:/app
+    command: celery -A celery_app beat --scheduler=redbeat.RedBeatScheduler --loglevel=info
+    labels:
+      - "com.instantcontract.service=celery-beat"
+      - "com.instantcontract.description=Celery Beat Scheduler for Periodic Tasks"
+
+  # Frontend 服务
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3001:80"  # 唯一对外暴露的端口
+    restart: unless-stopped
+    networks:
+      - instantcontract-network
+    depends_on:
+      - backend  # 确保后端先启动
+    healthcheck:
+      test: [ "CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    labels:
+      - "com.planet.service=frontend"
+      - "com.planet.description=planet Web3 Frontend"
+
+volumes:
+  postgres-data:
+    name: instantcontract-postgres-data
+  redis-data:
+    name: instantcontract-redis-data
+
+networks:
+  instantcontract-network:
+    driver: bridge
+    name: instantcontract-network

@@ -1,0 +1,294 @@
+server {
+    listen 80;
+    server_name localhost;
+    root /usr/share/nginx/html;
+    index index.html;
+    resolver ${NGINX_RESOLVER} valid=30s ipv6=off;
+    resolver_timeout 5s;
+    set $backend_upstream ${BACKEND_UPSTREAM};
+    limit_req_status 429;
+    limit_req_log_level warn;
+
+    # Gzip 压缩配置
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css text/xml text/javascript application/x-javascript application/xml+rss application/javascript application/json;
+
+    # 安全头部
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header Referrer-Policy "no-referrer-when-downgrade" always;
+
+    location /binance-stream/ {
+        proxy_pass https://stream.binance.com:9443/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "Upgrade";
+    }
+
+    # NGINX 限流命中时，返回统一 JSON，便于前端识别和日志聚合
+    error_page 429 = @rate_limit_exceeded;
+    location @rate_limit_exceeded {
+        add_header Content-Type application/json always;
+        add_header Retry-After "60" always;
+        return 429 '{"success":false,"error":{"code":"RATE_LIMIT_EXCEEDED","message":"请求过于频繁，请稍后再试","details":{"window":"1 minute","source":"nginx"}}}';
+    }
+
+    # 登录接口更严格限流（5次/分钟）
+    location ~ /auth/login$ {
+        # 允许短时突发（最多额外 5 个请求）并立即处理，不做排队延迟
+        limit_req zone=login_per_ip burst=5 nodelay;
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 超时设置
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+
+        # WebSocket 支持（如需要）
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+
+    # ========== API 反向代理配置 ==========
+    # 将 /api/* 请求代理到后端服务
+    location /api/ {
+        # 通用 API 限流（60次/分钟）
+        # 允许短时突发（最多额外 30 个请求）并立即处理，不做排队延迟
+        limit_req zone=api_per_ip burst=30 nodelay;
+        # 使用变量上游时避免在 proxy_pass 中附加 URI，防止路径改写异常导致 404
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+        
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # 超时设置
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+        
+        # WebSocket 支持（如需要）
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+    
+    # ========== SSE 专用配置 ==========
+    # SSE 端点需要特殊处理，禁用缓冲
+    
+    # 持仓结算通知 SSE
+    location /api/v1/positions/notifications/stream {
+        proxy_pass $backend_upstream/api/v1/positions/notifications/stream;
+        proxy_http_version 1.1;
+
+        # 隐藏上游 CORS 头，避免与网关重复导致浏览器判定无效 CORS
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Expose-Headers;
+
+        # CORS（SSE 专用）：确保预检和异常响应都带上跨域头
+        add_header Access-Control-Allow-Origin $http_origin always;
+        add_header Access-Control-Allow-Credentials "true" always;
+        add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization,Content-Type,Accept,Origin,X-Requested-With" always;
+        add_header Access-Control-Expose-Headers "Content-Length, Content-Type" always;
+        add_header Vary "Origin" always;
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+        
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # SSE 关键配置：禁用所有缓冲
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Connection '';
+        chunked_transfer_encoding off;
+        
+        # 告诉上游代理（Cloudflare/外层 Nginx）不要缓冲
+        add_header X-Accel-Buffering "no" always;
+        
+        # 超时设置（SSE 长连接）
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 86400s;
+        proxy_read_timeout 86400s;
+    }
+    
+    # 实时行情价格 SSE（支持动态 symbol 路径）
+    location ~ ^/api/v1/market/stream/ {
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+
+        # 隐藏上游 CORS 头，避免与网关重复导致浏览器判定无效 CORS
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Expose-Headers;
+
+        # CORS（SSE 专用）：确保预检和异常响应都带上跨域头
+        add_header Access-Control-Allow-Origin $http_origin always;
+        add_header Access-Control-Allow-Credentials "true" always;
+        add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization,Content-Type,Accept,Origin,X-Requested-With" always;
+        add_header Access-Control-Expose-Headers "Content-Length, Content-Type" always;
+        add_header Vary "Origin" always;
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+        
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # SSE 关键配置：禁用所有缓冲
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Connection '';
+        chunked_transfer_encoding off;
+        
+        # 告诉上游代理（Cloudflare/外层 Nginx）不要缓冲
+        add_header X-Accel-Buffering "no" always;
+        
+        # 超时设置（SSE 长连接）
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 86400s;
+        proxy_read_timeout 86400s;
+    }
+    
+    # 手动AI预测 SSE（支持动态 symbol 路径）
+    location ~ ^/api/v1/ai-prediction/start/sse/ {
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+
+        # 隐藏上游 CORS 头，避免与网关重复导致浏览器判定无效 CORS
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Expose-Headers;
+
+        # CORS（SSE 专用）：确保预检和异常响应都带上跨域头
+        add_header Access-Control-Allow-Origin $http_origin always;
+        add_header Access-Control-Allow-Credentials "true" always;
+        add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization,Content-Type,Accept,Origin,X-Requested-With" always;
+        add_header Access-Control-Expose-Headers "Content-Length, Content-Type" always;
+        add_header Vary "Origin" always;
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+        
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # SSE 关键配置：禁用所有缓冲
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Connection '';
+        chunked_transfer_encoding off;
+        
+        # 告诉上游代理（Cloudflare/外层 Nginx）不要缓冲
+        add_header X-Accel-Buffering "no" always;
+        
+        # 超时设置（SSE 长连接）
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 86400s;
+        proxy_read_timeout 86400s;
+    }
+    
+    # 免费AI预测 SSE（支持动态 symbol 路径）
+    location ~ ^/api/v1/ai-prediction/free-prediction/sse/ {
+        proxy_pass $backend_upstream;
+        proxy_http_version 1.1;
+
+        # 隐藏上游 CORS 头，避免与网关重复导致浏览器判定无效 CORS
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Expose-Headers;
+
+        # CORS（SSE 专用）：确保预检和异常响应都带上跨域头
+        add_header Access-Control-Allow-Origin $http_origin always;
+        add_header Access-Control-Allow-Credentials "true" always;
+        add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization,Content-Type,Accept,Origin,X-Requested-With" always;
+        add_header Access-Control-Expose-Headers "Content-Length, Content-Type" always;
+        add_header Vary "Origin" always;
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+        
+        # 传递客户端信息
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # SSE 关键配置：禁用所有缓冲
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Connection '';
+        chunked_transfer_encoding off;
+        
+        # 告诉上游代理（Cloudflare/外层 Nginx）不要缓冲
+        add_header X-Accel-Buffering "no" always;
+        
+        # 超时设置（SSE 长连接）
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 86400s;
+        proxy_read_timeout 86400s;
+    }
+    # ==========================================
+
+    # 静态资源缓存
+    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+
+    # HTML 文件不缓存
+    location ~* \.html$ {
+        expires -1;
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+    }
+
+    # SPA 路由支持 - 所有路由都返回 index.html
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 健康检查端点
+    location /health {
+        access_log off;
+        return 200 "healthy\n";
+        add_header Content-Type text/plain;
+    }
+
+    # 错误页面
+    error_page 404 /index.html;
+}

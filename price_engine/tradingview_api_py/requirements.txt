@@ -1,0 +1,9 @@
+# Python TradingView Bridge 依赖
+# 安装: pip install -r requirements.txt
+
+# 基础依赖（标准库即可，无需额外安装）
+# - subprocess
+# - json
+# - threading
+# - dataclasses
+# - pathlib
